@@ -598,6 +598,9 @@ pub(crate) struct Original {
     pub path: PathBuf,
     /// `None`: not known, so nothing made from it is removed.
     pub content: Option<lightcraft_preview::Hash128>,
+    /// A temporary download the import removes itself (`ImportOptions::temporary_sources`): its absence says nothing
+    /// about the copy, which is no one's last copy of the photo.
+    pub temporary: bool,
 }
 
 /// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity and content as written, and what it
@@ -615,7 +618,7 @@ impl Written {
     /// file is read (`None`: it can't be).
     pub(crate) fn copy_of(original: &Path, path: &Path, content: Option<lightcraft_preview::Hash128>) -> Option<Written> {
         let content = content.or_else(|| hash_file(path).ok());
-        Written::made_from(&Original { path: original.to_path_buf(), content }, path, content)
+        Written::made_from(&Original { path: original.to_path_buf(), content, temporary: false }, path, content)
     }
 
     /// [`Written::copy_of`] for a file that may have other bytes than its original (a DNG made from a raw).
@@ -627,6 +630,12 @@ impl Written {
 }
 
 impl Written {
+    /// This file, made from a temporary download when `temporary` ([`Original::temporary`]).
+    pub(crate) fn with_temporary_original(mut self, temporary: bool) -> Written {
+        self.original.temporary |= temporary;
+        self
+    }
+
     /// The file `dst` that [`place`] made (identified by `made`) from `src`, for a cleanup that removes it only while both
     /// still hold the same bytes. `None`: either can't be read now, or they differ, so nothing is removed on its account.
     pub(crate) fn placed(src: &Path, dst: &Path, made: FileId) -> Option<Written> {
@@ -635,7 +644,7 @@ impl Written {
             path: dst.to_path_buf(),
             made,
             content,
-            original: Original { path: src.to_path_buf(), content: Some(content) },
+            original: Original { path: src.to_path_buf(), content: Some(content), temporary: false },
         })
     }
 }
@@ -645,12 +654,26 @@ impl Written {
 /// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
 pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
     let stays = |w: &&Written| {
+        if w.original.temporary && fs::symlink_metadata(&w.original.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return !remove_orphan(w);
+        }
         let same = |original: &mut File| {
             hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.content.is_some_and(|c| hash_open_file(original).is_ok_and(|h| h == c))
         };
         !remove_ours(&w.path, Some(&w.made), &w.original.path, same, &mut |remove| remove())
     };
     files.iter().filter(stays).map(|w| w.path.clone()).collect()
+}
+
+/// Remove `w`, whose temporary original is gone, when it is still the file written (identity and content): a copy no
+/// catalog record joined has no other use. `false`: it stays. A file that is gone already does not.
+fn remove_orphan(w: &Written) -> bool {
+    if fs::symlink_metadata(&w.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return true;
+    }
+    FileId::of(&w.path).as_ref() == Some(&w.made)
+        && hash_file(&w.path).is_ok_and(|h| h == w.content)
+        && fs::remove_file(&w.path).inspect_err(|e| log::warn!("import: {} could not be removed: {e}", w.path.display())).is_ok()
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the

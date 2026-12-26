@@ -1403,7 +1403,7 @@ fn an_undo_checks_each_file_against_its_own_original() {
     for (n, bytes) in [("a.png", "photo"), ("a.xmp", "edits"), ("bk.png", "photo"), ("bk.xmp", "edits"), ("raw.nef", "raw"), ("raw.dng", "dng")] {
         std::fs::write(at(n), bytes).unwrap();
     }
-    let raw = |content| Original { path: at("raw.nef"), content };
+    let raw = |content| Original { path: at("raw.nef"), content, temporary: false };
     let hash = crate::import_move::hash_file(&at("raw.nef")).ok();
     let photo = Written::copy_of(&at("a.png"), &at("bk.png"), None).unwrap();
     let sidecar = Written::copy_of(&at("a.xmp"), &at("bk.xmp"), None).unwrap();

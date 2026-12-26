@@ -173,6 +173,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut original = crate::import_move::Original {
         path: PathBuf::from(&path),
         content: info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse),
+        temporary: false,
     };
     // the hash of the bytes the import read, or of the DNG it made from them
     let content_of = |info: &ProbeInfo| info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse);

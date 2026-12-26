@@ -2358,9 +2358,11 @@ mod tests {
         let mut before = Vec::new();
         files_under(&lib_a, &mut before);
 
-        let mut preparing =
-            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
-                .unwrap();
+        let mut preparing = crate::import::ImportJob::new(
+            &mut session,
+            crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, temporary_sources: true, ..Default::default() },
+        )
+        .unwrap();
         let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
         let cache = std::mem::take(&mut preparing.cache);
         let mut after = Vec::new();
@@ -2509,9 +2511,11 @@ mod tests {
         let mut before = Vec::new();
         files_under(&lib, &mut before);
 
-        let mut immich =
-            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
-                .unwrap();
+        let mut immich = crate::import::ImportJob::new(
+            &mut session,
+            crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, temporary_sources: true, ..Default::default() },
+        )
+        .unwrap();
         let batch = immich.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
         let cache = std::mem::take(&mut immich.cache);
         let mut after = Vec::new();

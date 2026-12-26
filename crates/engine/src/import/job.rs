@@ -116,6 +116,8 @@ pub struct Prepared {
     /// Copy as DNG: the import defaults that decided which raws are converted. The commit gives the photos their import
     /// look from them, not from defaults changed since: a DNG can't hold an infrared look chosen after it was made.
     pub(super) start: Option<std::sync::Arc<super::defaults::StartDefaults>>,
+    /// [`ImportOptions::temporary_sources`]: the files imported from are downloads the import removes itself.
+    pub(super) temporary_sources: bool,
 }
 
 /// A relink must not claim another photo's file, even under a different name. Resolve
@@ -704,6 +706,7 @@ impl Prepared {
     pub(crate) fn discard_uncommitted(&self, s: &Session) {
         let library = self.library.clone().unwrap_or_else(|| ImportLibrary::current(s));
         let files = self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r.on_disk()) } else { None }).flatten();
+        let files = files.map(|w| w.with_temporary_original(self.temporary_sources));
         s.import_claims.discard(s, &library, self.claims.as_ref(), files);
     }
 
@@ -1490,6 +1493,7 @@ impl ImportJob {
             scanned: files.len(),
             claims: Some(claim),
             library: Some(self.library_identity.clone()),
+            temporary_sources: opts.temporary_sources,
             start: (opts.convert_dng && mode == ImportMode::Copy).then(|| self.scan_reader.start.clone()),
             ..Default::default()
         };
