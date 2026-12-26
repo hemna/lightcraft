@@ -802,6 +802,8 @@ pub fn start_import(app: &mut LightcraftApp, d: &ImmichDialog) -> Result<Value, 
     if crate::import::running(app) {
         return Err("another import or library scan is still running — wait for it to finish".into());
     }
+    // a Synchronize Folder readies its files against the library as it is now, as this import does
+    crate::import::busy_synchronizing(app)?;
     if app.immich_task.as_ref().is_some_and(|t| t.searching) {
         return Err("a search is still running — wait for its page before importing".into());
     }
@@ -879,8 +881,13 @@ pub(crate) fn ask(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params
     if id != "immich.import" || params.get("background").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let mut params = params.clone();
-    params["background"] = json!(true);
+    // (a value that is not an object cannot carry `background`; the command's own answer is an error)
+    let Some(fields) = params.as_object() else {
+        return Some(Outcome::Done(failure("immich.import: params must be an object")));
+    };
+    let mut fields = fields.clone();
+    fields.insert("background".to_string(), json!(true));
+    let params = Value::Object(fields);
     let started = app
         .run("immich.import", params)
         .and_then(|r| r.get("jobId").and_then(Value::as_u64).ok_or_else(|| "immich.import did not return its job id".to_string()));

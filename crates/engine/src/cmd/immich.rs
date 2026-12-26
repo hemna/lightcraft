@@ -344,6 +344,31 @@ impl ImmichImportJob {
         s.retired_immich.push(RetiredImmich { rx, staging: self.staging.clone(), library: self.library });
     }
 
+    /// The app is closing with this run unfinished: stop it and leave no download behind. The
+    /// workers get until `deadline` to notice (a transfer stops at its next chunk, the commit
+    /// worker between files); the staging folder is removed once the download worker has stopped
+    /// (an open file would keep it on Windows). A commit worker that is still copying is handed to
+    /// the session, whose retired batches [`Session::stop_immich_import_at_exit`] then waits for.
+    pub fn stop_at_exit(&mut self, s: &mut Session, deadline: std::time::Instant) {
+        self.cancel();
+        if self.commit.is_some() {
+            self.abandon(s);
+            return;
+        }
+        if let Some(rx) = self.rx.take() {
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match rx.recv_timeout(left) {
+                    // the worker's last word, or no word more: it is over
+                    Ok(ImportMsg::Done { .. } | ImportMsg::WorkerFailed { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.staging);
+        self.finish(json!({ "failed": self.failed.clone(), "error": "the app was closed while the import ran" }));
+    }
+
     /// How much of the current file has arrived (1.0 when nothing is downloading).
     pub fn file_fraction(&self) -> f32 {
         if self.file_total == 0 {
@@ -773,9 +798,24 @@ fn server_of<'a>(s: &'a Session, p: &Value, cid: &'static str) -> Result<&'a Imm
     Ok(&s.immich_servers[i])
 }
 
-/// An ISO-8601-ish date parameter: present, bounded, and free of control characters.
+/// Which moment of a day a date-only value means: the server wants a full date and time, and a range
+/// that names a day covers all of it.
 #[cfg(not(target_arch = "wasm32"))]
-fn date_param(p: &Value, key: &str, cid: &'static str) -> Result<Option<String>> {
+#[derive(Clone, Copy)]
+enum DayEdge {
+    Start,
+    End,
+}
+
+/// A date parameter as the server wants it, a full ISO 8601 date and time in UTC: a date like
+/// `2026-01-01` becomes the start of that day (`createdAfter`, `updatedAfter`) or its end
+/// (`createdBefore`), a date and time without a zone is taken as UTC, and a date and time with a
+/// zone is kept. Anything else (a number, a word, a date that does not exist) is refused; an
+/// empty string is no filter.
+#[cfg(not(target_arch = "wasm32"))]
+fn date_param(p: &Value, key: &str, cid: &'static str, edge: DayEdge) -> Result<Option<String>> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    let refuse = || bad(cid, format!("`{key}` must be an ISO 8601 date like 2026-01-01 or 2026-01-01T00:00:00Z"));
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(d)) => {
@@ -784,9 +824,24 @@ fn date_param(p: &Value, key: &str, cid: &'static str) -> Result<Option<String>>
                 return Ok(None);
             }
             if d.len() > 64 || d.chars().any(char::is_control) {
-                return Err(bad(cid, format!("`{key}` must be an ISO 8601 date like 2026-01-01 or 2026-01-01T00:00:00Z")));
+                return Err(refuse());
             }
-            Ok(Some(d.to_string()))
+            if d.len() == 10
+                && let Ok(day) = NaiveDate::parse_from_str(d, "%Y-%m-%d")
+            {
+                let time = match edge {
+                    DayEdge::Start => "T00:00:00.000Z",
+                    DayEdge::End => "T23:59:59.999Z",
+                };
+                return Ok(Some(format!("{}{time}", day.format("%Y-%m-%d"))));
+            }
+            if DateTime::parse_from_rfc3339(d).is_ok() {
+                return Ok(Some(d.to_string()));
+            }
+            if let Ok(at) = NaiveDateTime::parse_from_str(d, "%Y-%m-%dT%H:%M:%S%.f") {
+                return Ok(Some(at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()));
+            }
+            Err(refuse())
         }
         _ => Err(bad(cid, format!("`{key}` must be a date string"))),
     }
@@ -914,9 +969,9 @@ fn browse_network(url: &str, key: &str, p: &Value) -> Result<Value> {
             Some(v) => Some(v.as_bool().ok_or_else(|| bad(CID, "`isFavorite` must be true or false"))?),
         },
         rating,
-        created_after: date_param(p, "createdAfter", CID)?,
-        created_before: date_param(p, "createdBefore", CID)?,
-        updated_after: date_param(p, "updatedAfter", CID)?,
+        created_after: date_param(p, "createdAfter", CID, DayEdge::Start)?,
+        created_before: date_param(p, "createdBefore", CID, DayEdge::End)?,
+        updated_after: date_param(p, "updatedAfter", CID, DayEdge::Start)?,
         asset_type: match p.get("type") {
             None | Some(Value::Null) => Some("IMAGE".to_string()),
             Some(Value::String(t)) if t == "IMAGE" => Some(t.clone()),
@@ -1079,6 +1134,69 @@ fn ensure_copy_destination(s: &Session, destination: Option<&str>) -> Result<()>
     }
 }
 
+/// The prefix of every staging folder's name; the process id follows it.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGING_PREFIX: &str = "lightcraft-immich-";
+
+/// Whether the process `pid` still runs. When that cannot be told, it does.
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else { return true };
+    !matches!(test_kill_process(pid), Err(Errno::SRCH))
+}
+
+/// Whether the staging folder `dir`, named for the process `pid`, was left behind by a run that
+/// ended without removing it. Where a process cannot be looked up, a folder untouched for a day is
+/// one.
+#[cfg(not(target_arch = "wasm32"))]
+fn staging_is_abandoned(pid: u32, dir: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        !process_is_alive(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        std::fs::metadata(dir).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day)
+    }
+}
+
+/// Remove the staging folders in `root` that a process other than this one left behind, where
+/// `abandoned(pid, folder)` says its run is over (a crash, or a quit that did not get to clean up).
+/// Only folders of the exact shape [`staging_dir_for`] makes, and never a link. Returns the ones
+/// removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_abandoned_staging(root: &std::path::Path, abandoned: impl Fn(u32, &std::path::Path) -> bool) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGING_PREFIX)) else { continue };
+        let mut parts = rest.split('-');
+        let (Some(pid), Some(nanos), Some(seq), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
+        let (Ok(pid), true, true) = (
+            pid.parse::<u32>(),
+            !nanos.is_empty() && nanos.chars().all(|c| c.is_ascii_hexdigit()),
+            !seq.is_empty() && seq.chars().all(|c| c.is_ascii_hexdigit()),
+        ) else {
+            continue;
+        };
+        let path = entry.path();
+        let is_folder = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        if pid == std::process::id() || !is_folder || !abandoned(pid, &path) {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
 /// One fresh staging folder per import: a per-process sequence plus the clock make the name
 /// unpredictable (a pid alone is guessable), and on Unix the folder is created `0700`, so a
 /// neighbour on the same box cannot list it or plant a file in it before the import pipeline
@@ -1110,8 +1228,14 @@ fn staging_dir_for(library: Option<&std::path::Path>, destination: Option<&std::
         }
     };
     std::fs::create_dir_all(&root).map_err(|e| EngineError::Other(format!("immich.import: could not create the staging folder: {e}")))?;
+    // what an earlier run that died left here is private photos nobody will ask for again; it can be
+    // gigabytes, so it goes on a thread of its own
+    let swept = root.clone();
+    let _ = std::thread::Builder::new().name("lc-immich-sweep".into()).spawn(move || {
+        remove_abandoned_staging(&swept, staging_is_abandoned);
+    });
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = root.join(format!("lightcraft-immich-{}-{nanos:x}-{:x}", std::process::id(), STAGING_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let dir = root.join(format!("{STAGING_PREFIX}{}-{nanos:x}-{:x}", std::process::id(), STAGING_SEQ.fetch_add(1, Ordering::Relaxed)));
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(false);
     #[cfg(unix)]
@@ -1522,7 +1646,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Photo Server",
             [],
             None,
-            "{server?, album? (name or id), isFavorite?, rating? (1-5), createdAfter?/createdBefore? (ISO date, photo-taken day), updatedAfter?, type? (IMAGE|VIDEO; LightCraft imports IMAGE only), page? (1-based), pageSize? (1-1000, default 60)} — one page of image assets on the server → {page, maybeMore, assets: [{id, checksum, fileName, createdAt, isFavorite, rating}]}",
+            "{server?, album? (name or id), isFavorite?, rating? (1-5), createdAfter?/createdBefore? (ISO date or date and time, photo-taken: a date means the start of that day for createdAfter and its end for createdBefore), updatedAfter? (ISO date or date and time), type? (IMAGE|VIDEO; LightCraft imports IMAGE only), page? (1-based), pageSize? (1-1000, default 60)} — one page of image assets on the server → {page, maybeMore, assets: [{id, checksum, fileName, createdAt, isFavorite, rating}]}",
             always,
             browse
         ));
@@ -1590,6 +1714,62 @@ mod tests {
         let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 5) as u8, (i / w * 7) as u8, seed, 255]).collect();
         let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
         lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap()
+    }
+
+    /// Ask `browse_network` for `params` of a server that answers an empty page, and give the search body it was sent.
+    fn browse_body(params: Value) -> Value {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let body = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break Vec::new();
+                }
+                got.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let want = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    if rest.len() >= want {
+                        break rest.as_bytes()[..want].to_vec();
+                    }
+                }
+            };
+            let reply = br#"{"assets":{"total":0,"count":0,"items":[],"nextPage":null}}"#;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(reply);
+            body
+        });
+        browse_network(&base, "k", &params).unwrap();
+        serde_json::from_slice(&server.join().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn date_only_filters_are_sent_as_full_times_that_cover_the_day_they_name() {
+        let sent = browse_body(json!({"createdAfter": "2026-01-01", "createdBefore": "2026-01-31", "updatedAfter": "2026-02-01"}));
+        assert_eq!(sent["takenAfter"], "2026-01-01T00:00:00.000Z", "{sent}");
+        assert_eq!(sent["takenBefore"], "2026-01-31T23:59:59.999Z", "{sent}");
+        assert_eq!(sent["updatedAfter"], "2026-02-01T00:00:00.000Z", "{sent}");
+        // a date and time is not a day: it goes as it is (a zone-less one is UTC)
+        let sent = browse_body(json!({"createdAfter": "2026-01-01T08:30:00+02:00", "createdBefore": "2026-01-31T10:00:00"}));
+        assert_eq!(sent["takenAfter"], "2026-01-01T08:30:00+02:00", "{sent}");
+        assert_eq!(sent["takenBefore"], "2026-01-31T10:00:00.000Z", "{sent}");
+    }
+
+    #[test]
+    fn text_that_is_neither_a_date_nor_a_date_and_time_is_refused_before_a_request() {
+        for bad_value in ["yesterday", "2026-02-30", "2026-1-1", "01/02/2026", "2026-01-01T25:00:00Z", "2026"] {
+            let r = browse_network("http://127.0.0.1:1", "k", &json!({"createdBefore": bad_value}));
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("ISO 8601")), "{bad_value}: {r:?}");
+        }
     }
 
     #[test]
@@ -1967,6 +2147,112 @@ mod tests {
         assert!(!staging.exists(), "the session poll removed staging");
         assert!(copied.iter().all(|p| !p.exists()), "the abandoned batch's copies are gone: {copied:?}");
         let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn quitting_during_the_downloads_removes_the_staging_folder() {
+        let activity = crate::activity::Activity::default();
+        let staging = scratch("exit-download");
+        std::fs::write(staging.join("partial.jpg"), b"downloaded so far").unwrap();
+        let (mut job, tx) = test_job(&activity, staging.clone(), 0);
+        let client = job.client.clone();
+        // the worker reports its end once it is told to stop
+        let worker = std::thread::spawn(move || {
+            while !client.cancelled() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = tx.send(ImportMsg::Done { paths: Vec::new(), failed: Vec::new(), bytes: 0 });
+        });
+        let mut session = Session::new();
+        job.library = session.library_generation();
+        session.immich_import = Some(job);
+        session.stop_immich_import_at_exit(std::time::Duration::from_secs(20));
+        worker.join().unwrap();
+        assert!(!staging.exists(), "the downloads are gone before the process ends");
+        assert!(session.immich_import.is_none());
+        assert!(activity.list().is_empty(), "the activity row is released: {:?}", activity.list());
+    }
+
+    #[test]
+    fn quitting_while_the_commit_worker_is_stuck_still_removes_the_staging_folder() {
+        let activity = crate::activity::Activity::default();
+        let staging = scratch("exit-stuck");
+        std::fs::write(staging.join("done.jpg"), b"downloaded").unwrap();
+        let mut session = Session::new();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (_commit_tx, rx) = std::sync::mpsc::channel::<CommitMsg>();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        job.commit = Some(CommitPhase { rx, opts: crate::import::ImportOptions::default(), now: String::new(), cancel: cancel.clone() });
+        session.immich_import = Some(job);
+        let started = std::time::Instant::now();
+        session.stop_immich_import_at_exit(std::time::Duration::from_millis(100));
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed), "the commit worker is told to stop");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "the wait is bounded");
+        assert!(!staging.exists(), "the staging folder goes even when the worker did not answer");
+        assert!(session.retired_immich.is_empty());
+    }
+
+    #[test]
+    fn quitting_after_the_commit_worker_answered_removes_its_copies_and_the_staging_folder() {
+        let lib = scratch("exit-commit-lib");
+        let staging = scratch("exit-commit-staging");
+        let source = staging.join("EXIT.png");
+        std::fs::write(&source, png(33)).unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(&lib, false).unwrap();
+        let mut before = Vec::new();
+        files_under(&lib, &mut before);
+        let mut preparing =
+            crate::import::ImportJob::new(&mut session, crate::import::ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() })
+                .unwrap();
+        let batch = preparing.prepare(&[source.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cache = std::mem::take(&mut preparing.cache);
+        let mut after = Vec::new();
+        files_under(&lib, &mut after);
+        let copied: Vec<_> = after.iter().filter(|p| !before.contains(p)).cloned().collect();
+        assert_eq!(copied.len(), 1, "the commit worker's copy is in the library: {after:?}");
+
+        let activity = crate::activity::Activity::default();
+        let (mut job, _tx) = test_job(&activity, staging.clone(), session.library_generation());
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.commit = Some(CommitPhase {
+            rx,
+            opts: crate::import::ImportOptions::default(),
+            now: String::new(),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        tx.send(CommitMsg::Prepared { batch: Box::new(batch), cache }).unwrap();
+        session.immich_import = Some(job);
+        session.stop_immich_import_at_exit(std::time::Duration::from_secs(20));
+        assert!(!staging.exists(), "the staging folder is removed");
+        assert!(copied.iter().all(|p| !p.exists()), "copies no catalog record joined are removed: {copied:?}");
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_new_staging_folder_clears_the_ones_dead_runs_left_but_not_a_live_runs() {
+        let root = scratch("sweep");
+        let me = std::process::id();
+        let make = |name: String| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("IMG.jpg"), b"photo").unwrap();
+            dir
+        };
+        let dead = make("lightcraft-immich-4000000-1a2b-0".to_string());
+        let alive = make("lightcraft-immich-4000001-1a2b-0".to_string());
+        let mine = make(format!("lightcraft-immich-{me}-1a2b-0"));
+        let other_name = make("lightcraft-immich-notes".to_string());
+        let not_a_run = make("lightcraft-immich-4000000-zz-0".to_string());
+        let a_file = root.join("lightcraft-immich-4000002-1a2b-0");
+        std::fs::write(&a_file, b"x").unwrap();
+        let removed = remove_abandoned_staging(&root, |pid, _| pid != 4_000_001);
+        assert_eq!(removed, vec![dead.clone()]);
+        assert!(!dead.exists(), "the dead run's downloads are gone");
+        for kept in [&alive, &mine, &other_name, &not_a_run, &a_file] {
+            assert!(kept.exists(), "{kept:?} is not an abandoned staging folder");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

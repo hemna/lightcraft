@@ -1134,6 +1134,9 @@ impl LightcraftApp {
     /// A host is already exiting and can no longer settle Trash work on later frames.
     pub fn finish_background_file_work_at_exit(&mut self) {
         trash_run::settle_at_exit(self);
+        // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {

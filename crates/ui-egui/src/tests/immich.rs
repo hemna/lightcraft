@@ -1587,3 +1587,46 @@ fn an_import_asked_over_the_control_channel_is_refused_while_an_ordinary_import_
     assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "nothing was asked of the server");
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn an_import_with_params_that_are_not_an_object_is_refused_not_a_crash() {
+    let (base, seen) = start_router(8).unwrap();
+    let (mut h, lib) = app_with_home(&base, "control-import-params");
+    for params in [json!([]), json!("x"), json!(7), json!(true)] {
+        let r = h.request("engine.execute", json!({"command": "immich.import", "params": params}), T);
+        assert_eq!(r["ok"], false, "{params}: {r}");
+    }
+    assert!(h.app.session.immich_import.is_none(), "no run started");
+    assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "nothing was asked of the server");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn the_dialog_refuses_to_import_while_a_folder_is_being_synchronized() {
+    let (base, seen) = start_router(8).unwrap();
+    let (mut h, lib) = app_with_home(&base, "dialog-import-sync");
+    let run = crate::sync::stall_run(&mut h.app, "trip");
+    let r = crate::immich::start_import(&mut h.app, &crate::immich::ImmichDialog::default());
+    assert!(r.as_ref().is_err_and(|e| e.contains("synchronized")), "{r:?}");
+    h.app.sync_run = None;
+    drop(run);
+    assert!(h.app.session.immich_import.is_none(), "no run started");
+    assert!(seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "nothing was asked of the server");
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn a_folder_synchronize_is_refused_while_a_photo_server_import_runs() {
+    let (base, _seen, download) = start_gated_router(64).unwrap();
+    let _release = ReleaseOnDrop(download);
+    let (mut h, lib) = app_with_home(&base, "sync-during-import");
+    h.app.session.execute("immich.verify", &json!({"server": "Home"})).unwrap();
+    h.app.session.execute("immich.import", &json!({"server": "Home", "ids": ["a1"], "background": true})).unwrap();
+    assert!(h.app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none()), "the run is under way");
+    let lib_path = lib.to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "folder.synchronize", "params": {"path": lib_path}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("Photo Server import is running")), "{r}");
+    assert!(h.app.sync_run.is_none(), "no synchronize started");
+    let _ = std::fs::remove_dir_all(&lib);
+}

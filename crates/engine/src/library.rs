@@ -2264,6 +2264,30 @@ impl Session {
         }
     }
 
+    /// The app is closing: stop a running background Immich import and remove its downloads from
+    /// the temp folder, which nothing else would do once the process ends. The workers get `wait`
+    /// to stop (a download ends at its next chunk, the commit worker between files); what a commit
+    /// worker had copied is checked against the catalog like any abandoned batch, and what it still
+    /// holds after the wait is left to the operating system, apart from the staging folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_immich_import_at_exit(&mut self, wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        if let Some(mut job) = self.immich_import.take()
+            && job.finished.is_none()
+        {
+            job.stop_at_exit(self, deadline);
+        }
+        while !self.retired_immich.is_empty() && std::time::Instant::now() < deadline {
+            self.poll_retired_immich();
+            if !self.retired_immich.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        for retired in std::mem::take(&mut self.retired_immich) {
+            let _ = std::fs::remove_dir_all(&retired.staging);
+        }
+    }
+
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
     /// kept the files it was, a lock that couldn't be taken, a saved map source that can't be
     /// used, or a stop that could not be saved (the UI shows each once; the CLI and MCP print them on stderr).
