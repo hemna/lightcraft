@@ -239,7 +239,9 @@ mod tests {
         let files = (0..n).map(|i| {
             let path = dir.join(format!("copy-{i}.jpg"));
             std::fs::write(&path, b"copy").unwrap();
-            Written::of(&path).unwrap()
+            let original = dir.join(format!("original-{i}.jpg"));
+            std::fs::write(&original, b"copy").unwrap();
+            Written::copy_of(&original, &path, None).unwrap()
         });
         let files = files.collect();
         (dir, files)
@@ -289,10 +291,11 @@ mod tests {
     fn one_cleanup_pass_reads_the_catalog_paths_once_for_all_its_copies() {
         let (dir, files) = copies("scan", 5);
         let s = Session::new();
+        let paths: Vec<PathBuf> = files.iter().map(|w| w.path.clone()).collect();
         hooks::CATALOG_PATH_SCANS.with(|n| n.set(0));
         s.import_claims.discard(&s, &ImportLibrary::current(&s), None, files.into_iter());
         assert_eq!(hooks::CATALOG_PATH_SCANS.with(|n| n.get()), 1, "one cleanup pass must reuse one catalog path set");
-        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "all unclaimed copies are removed");
+        assert!(paths.iter().all(|p| !p.exists()), "all unclaimed copies are removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -300,13 +303,14 @@ mod tests {
     fn cleanup_holds_the_claims_lock_from_its_final_check_through_unlink() {
         let (dir, files) = copies("lock", 1);
         let s = Session::new();
+        let paths: Vec<PathBuf> = files.iter().map(|w| w.path.clone()).collect();
         let observed = Arc::new(AtomicBool::new(false));
         let (seen, probe) = (observed.clone(), s.import_claims.clone());
         let locked = move |_: &Path| seen.store(matches!(probe.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock)), Ordering::SeqCst);
         hooks::with(&hooks::BEFORE_UNLINK, locked, || {
             s.import_claims.discard(&s, &ImportLibrary::current(&s), None, files.into_iter());
         });
-        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "the unclaimed copy is removed");
+        assert!(paths.iter().all(|p| !p.exists()), "the unclaimed copy is removed");
         assert!(observed.load(Ordering::SeqCst), "another import must not be able to claim the path between the final check and the removal");
         let _ = std::fs::remove_dir_all(&dir);
     }
