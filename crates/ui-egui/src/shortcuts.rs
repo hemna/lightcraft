@@ -1412,7 +1412,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     };
     // The engine appends recovery details to the result, leaving the history label unchanged.
     if let (Some(message), Some(entry)) = (label.as_str(), reversed)
-        && message != entry.label
+        && message != crate::undo_label_text(&entry.label)
     {
         app.toast_error(ctx, message);
     } else {
