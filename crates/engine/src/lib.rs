@@ -311,6 +311,28 @@ impl CheckedDngRedo {
     }
 }
 
+/// What an Auto Import appends to the label of each undo step it commits (and strips when it folds them into one), so its
+/// own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
+/// ([`undo_label_text`]).
+const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
+
+/// The tag that marks the undo steps of the Auto Import `group`.
+pub fn auto_import_undo_tag(group: u64) -> String {
+    format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
+}
+
+/// The label without Auto Import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
+pub fn undo_label_text(label: &str) -> &str {
+    label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
+}
+
+/// Remove Auto Import's tag from `label`, in place.
+pub fn strip_auto_import_undo_tag(label: &mut String) {
+    if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
+        label.truncate(at);
+    }
+}
+
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
@@ -2235,7 +2257,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), false, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), false, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -2257,7 +2279,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
@@ -2374,7 +2396,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), true, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
@@ -2399,7 +2421,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left

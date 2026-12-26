@@ -2095,7 +2095,7 @@ impl Session {
     }
 
     /// Load the Immich servers (with their API keys) from the per-user settings file. A session
-    /// with no library (the CLI and MCP) calls this at startup; opening a library loads them too.
+    /// with no library (the desktop app's, the CLI and MCP) calls this at startup; opening a library loads them too.
     pub fn load_immich(&mut self) {
         self.immich_servers = crate::cmd::immich::load(self);
     }

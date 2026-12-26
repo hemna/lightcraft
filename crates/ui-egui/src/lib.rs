@@ -15,24 +15,9 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
-/// An invisible suffix Auto Import puts on its undo labels between batches, so its finish can
-/// tell its own commits from other callers' commits made in the same window.
-const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
-
-pub(crate) fn auto_import_undo_tag(group: u64) -> String {
-    format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
-}
-
-/// The label without Auto Import's in-progress tag (for the Undo menu while an import runs).
-pub(crate) fn undo_label_text(label: &str) -> &str {
-    label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
-}
-
-pub(crate) fn strip_auto_import_undo_tag(label: &mut String) {
-    if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
-        label.truncate(at);
-    }
-}
+// Auto Import's invisible suffix on its undo labels between batches, so its finish can tell its own commits from other
+// callers' commits made in the same window (kept by the engine, whose outputs never show it).
+pub(crate) use lightcraft_engine::{auto_import_undo_tag, strip_auto_import_undo_tag, undo_label_text};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
